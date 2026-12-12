@@ -1,58 +1,94 @@
-import numpy as np
+"""
+Model loading and inference.
+
+Models are produced by `python -m experiments.soft_sensor.train_real` and must
+exist before the API starts. There is deliberately no silent fallback formula:
+if the models are missing, the API refuses to start, so a demo can never show
+numbers that did not come from the trained models.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Dict
+
 import joblib
-import os
-import logging
-from backend.digital_twin.formulas import EffluentSample
+import numpy as np
 
-logger = logging.getLogger("EffluentWatch-Inference")
+from backend.models.dataset import FEATURES
 
-MODEL_DIR = os.path.join(os.path.dirname(__file__), "trained_models")
+MODEL_DIR = Path(__file__).resolve().parent / "trained_models"
+Z90 = 1.645
 
-rf_cod = None
-rf_bod = None
-iso = None
 
-def load_models():
-    global rf_cod, rf_bod, iso
-    try:
-        if os.path.exists(os.path.join(MODEL_DIR, "rf_cod.pkl")):
-            rf_cod = joblib.load(os.path.join(MODEL_DIR, "rf_cod.pkl"))
-            rf_bod = joblib.load(os.path.join(MODEL_DIR, "rf_bod.pkl"))
-            iso = joblib.load(os.path.join(MODEL_DIR, "iso_effluent.pkl"))
-            logger.info("Successfully loaded EffluentWatch ML Models.")
-        else:
-            logger.warning("ML Models not found in %s! Using synthetic fallback inference.", MODEL_DIR)
-    except Exception as e:
-        logger.error(f"Failed to load models: {e}")
+class ModelsMissing(RuntimeError):
+    pass
 
-load_models()
 
-def infer_models(sample: EffluentSample):
-    """
-    Phase 2 Inference: Predict COD, BOD and anomaly score with Uncertainty (±).
-    """
-    if rf_cod is None or rf_bod is None or iso is None:
-        # Synthetic fallback for MVP Phase 2 testing
-        cod_hat = sample.turbidity_ntu * 1.5 + (100 - sample.ph * 10) + 10
-        bod_hat = cod_hat * 0.4
-        
-        # Phase 2 Uncertainty: higher turbidity = higher variance/uncertainty
-        cod_std = 2.0 + (sample.turbidity_ntu * 0.1)
-        bod_std = cod_std * 0.4
+@dataclass
+class Estimate:
+    value: float
+    low: float   # 90% interval, from spread of the forest's trees
+    high: float
 
-        iso_score = 0.0
-        if sample.ec_uScm > 2000 or sample.turbidity_ntu > 150:
-            iso_score = 0.8
-        return cod_hat, bod_hat, iso_score, cod_std, bod_std
 
-    x = np.array([[sample.ph, sample.temp_c, sample.ec_uScm,
-                   sample.turbidity_ntu, sample.do_mgL, sample.flow_m3_per_h]])
-                   
-    # If using actual trees, we could extract per-tree variance, using mock std for now
-    cod_hat = float(rf_cod.predict(x)[0])
-    bod_hat = float(rf_bod.predict(x)[0])
-    cod_std = float(np.std([tree.predict(x)[0] for tree in rf_cod.estimators_])) if hasattr(rf_cod, 'estimators_') else 5.0
-    bod_std = float(np.std([tree.predict(x)[0] for tree in rf_bod.estimators_])) if hasattr(rf_bod, 'estimators_') else 2.0
-    
-    iso_score = float(-iso.decision_function(x)[0])
-    return cod_hat, bod_hat, iso_score, cod_std, bod_std
+@dataclass
+class Inference:
+    cod: Estimate
+    bod: Estimate
+    anomaly_score: float      # 0 = typical plant behaviour, 1 = highly unusual
+    is_anomaly: bool
+
+
+@lru_cache(maxsize=1)
+def _models():
+    paths = {n: MODEL_DIR / f for n, f in (
+        ("cod", "rf_cod.joblib"), ("bod", "rf_bod.joblib"), ("iso", "iso_effluent.joblib"))}
+    missing = [str(p) for p in paths.values() if not p.exists()]
+    if missing:
+        raise ModelsMissing(
+            "Trained models not found: " + ", ".join(missing) +
+            ". Run: python -m experiments.soft_sensor.train_real")
+    return {n: joblib.load(p) for n, p in paths.items()}
+
+
+@lru_cache(maxsize=1)
+def model_card() -> Dict:
+    p = MODEL_DIR / "model_card.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def ensure_loaded() -> None:
+    _models()
+
+
+def _estimate(model, x: np.ndarray) -> Estimate:
+    per_tree = np.array([t.predict(x)[0] for t in model.estimators_])
+    mu, sd = per_tree.mean(), per_tree.std()
+    return Estimate(
+        value=float(np.expm1(mu)),
+        low=float(np.expm1(mu - Z90 * sd)),
+        high=float(np.expm1(mu + Z90 * sd)),
+    )
+
+
+def _iso_transform(x: np.ndarray) -> np.ndarray:
+    return np.log1p(np.abs(x)) * np.sign(x)
+
+
+def infer(reading: Dict[str, float]) -> Inference:
+    m = _models()
+    x = np.array([[reading[f] for f in FEATURES]], dtype=float)
+    xi = _iso_transform(x)
+    # Below the threshold (set on training data, stored in the model card) = alarm.
+    threshold = model_card().get("models", {}).get("anomaly", {}).get("alarm_threshold", 0.0)
+    margin = float(m["iso"].decision_function(xi)[0]) - threshold
+    anomaly_score = float(1.0 / (1.0 + np.exp(margin * 40.0)))  # 0.5 exactly at the threshold
+    return Inference(
+        cod=_estimate(m["cod"], x),
+        bod=_estimate(m["bod"], x),
+        anomaly_score=anomaly_score,
+        is_anomaly=margin < 0,
+    )

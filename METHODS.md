@@ -1,266 +1,72 @@
-# EffluentWatch AI — Complete ML/AI Architecture & Verification Report
+# Methods
 
----
+## Problem
 
-## 1. System Overview
+COD and BOD are the main indicators regulators use for organic pollution in effluent, but both need laboratory analysis (BOD takes five days in its standard form, three days in the Indian variant). pH, conductivity and suspended solids can be measured continuously with inexpensive online sensors. EffluentWatch learns the relationship between the two, so a likely breach can be flagged between laboratory tests.
 
-EffluentWatch is a **hybrid AI system** combining **supervised learning** (for pollution prediction) and **unsupervised learning** (for anomaly detection) to provide real-time environmental risk scoring for industrial effluent outlets.
+## Data
 
-```mermaid
-graph TD
-    A[IoT Sensors: pH, EC, Turbidity, DO, Temp, Flow] --> B[FastAPI Ingestion Endpoint]
-    B --> C[AI Monitoring Engine]
-    C --> D[Model 1: COD Prediction - RandomForest]
-    C --> E[Model 2: BOD Prediction - RandomForest]
-    C --> F[Model 3: Anomaly Detection - IsolationForest]
-    C --> G[Rolling Z-Score Statistical Engine]
-    D --> H[Confidence & Uncertainty Estimation]
-    E --> H
-    F --> I[Anomaly Score Blending]
-    G --> I
-    H --> J[Risk Score Computation]
-    I --> J
-    J --> K[Pattern Classification]
-    K --> L[Dashboard: Real-Time Risk + Alerts]
+**UCI Water Treatment Plant** (Bejar, Cortes & Poch, 1993): daily records from an urban wastewater treatment plant near Barcelona, 1 Jan 1990 to 30 Oct 1991, 527 days. Samples were taken at three points: raw influent (E), input to the secondary settler (D) and final effluent (S). Each point has pH, conductivity (COND), suspended solids (SS), COD (DQO) and BOD (DBO).
+
+We stack the three points into one table: one row per (day, point). Pooling the points gives the models a wide concentration range, from treated effluent (COD around 90 mg/L) to raw sewage (around 400 mg/L). Rows missing an input or the target are dropped; nothing is imputed.
+
+## Split
+
+The split is **chronological**: days before 24 Apr 1991 are for training (75%), and later days are for testing. There is no random shuffling, so nothing from the future reaches the model. The anomaly detector and its alarm threshold also use training days only.
+
+## Soft-sensors (COD and BOD)
+
+- **Inputs:** pH, conductivity (µS/cm), suspended solids (mg/L).
+- **Model:** Random Forest regression with 300 trees and min_samples_leaf=3, fitted on log(1+y) to handle the skewed concentration distribution.
+- **Uncertainty:** mean ± 1.645 × the standard deviation of the per-tree predictions (in log space), reported as a "90% range". On held-out data this range covers the lab value 78% of the time. It is therefore narrower than a calibrated 90% interval, and the dashboard presents it as indicative.
+
+| Held-out (Apr–Oct 1991) | COD | BOD |
+|---|---|---|
+| R² | 0.79 | 0.80 |
+| Mean absolute error | 45.3 mg/L | 20.1 mg/L |
+| Naive baseline (training median) error | 123.0 mg/L | 58.4 mg/L |
+| Breach precision / recall vs CPCB limit | 0.89 / 0.84 (limit 250) | 1.00 / 0.97 (limit 30) |
+
+Suspended solids carry most of the COD signal (91% of feature importance), followed by conductivity (7%) and pH (2%).
+
+## Unusual-discharge detection
+
+- **Model:** Isolation Forest (300 trees) on sign(x)·log(1+|x|) of the three sensor readings from training days.
+- **Alarm threshold:** the 0.5th percentile of training scores, so about 1 alarm per 200 normal readings is accepted by design. This is chosen without test data.
+- **False alarms on real held-out readings:** 0.3%.
+- **Detection:** public data contains no labelled illegal discharges. We inject a synthetic signature into each real held-out reading and measure how many are caught. The signature is a pH shift of 1.5–3 units, conductivity raised by 1,500–4,000 µS/cm, and suspended solids multiplied by 3–8. Detected: 100%. This shows the detector reacts to that signature. It does not prove performance on real discharges, which needs field data.
+
+## Decision logic
+
+For each reading, `backend/digital_twin/engine.py` assigns:
+
+- **CRITICAL** when any of these holds:
+  - the lower end of the COD or BOD range is above the limit;
+  - pH is outside 5.5–9.0;
+  - suspended solids are above twice the limit;
+  - the anomaly score is above 0.8.
+- **WARNING** when any of these holds:
+  - the COD or BOD estimate, or the upper end of its range, is above the limit;
+  - suspended solids are above the limit;
+  - an anomaly is flagged;
+  - COD jumps more than 3 standard deviations from the outlet's recent readings.
+- **NORMAL** otherwise.
+
+Every status comes with the specific reasons that triggered it.
+
+Limits default to CPCB General Standards for discharge into inland surface water (COD 250, BOD 30, TSS 100 mg/L, pH 5.5–9.0) and can be configured per deployment.
+
+## Reproduce
+
+```bash
+python -m experiments.soft_sensor.train_real
 ```
 
----
+This rewrites the three models and `model_card.json`. The seed is fixed (42), so results are deterministic for a given scikit-learn version.
 
-## 2. The Three ML Models
+## Limitations and next steps
 
-### Model 1 — COD Prediction (Supervised Regression)
-
-| Property | Value |
-|----------|-------|
-| **Algorithm** | `RandomForestRegressor` (scikit-learn) |
-| **Purpose** | Predict Chemical Oxygen Demand (COD) from cheap sensor inputs |
-| **n_estimators** | 100 decision trees |
-| **max_depth** | 10 |
-| **Input Features** | `pH, temp_c, ec_uScm, turbidity_ntu, do_mgL, flow_m3_per_h` |
-| **Output** | `cod_mgL` (continuous, mg/L) |
-| **Training Data** | 5,000 synthetic samples (80/20 train-test split) |
-
-#### Verified Training Results
-```
-COD R² Score : 0.942
-COD MAE      : 13.73 mg/L
-```
-> **R² = 0.942** means the model explains **94.2%** of the variance in COD values. This is a strong result for environmental soft-sensing.
-
----
-
-### Model 2 — BOD Prediction (Supervised Regression)
-
-| Property | Value |
-|----------|-------|
-| **Algorithm** | `RandomForestRegressor` (scikit-learn) |
-| **Purpose** | Predict Biochemical Oxygen Demand (BOD) from the same sensor inputs |
-| **n_estimators** | 100 decision trees |
-| **max_depth** | 10 |
-| **Input Features** | Same 6 features as COD model |
-| **Output** | `bod_mgL` (continuous, mg/L) |
-
-#### Verified Training Results
-```
-BOD R² Score : 0.722
-BOD MAE      : 15.83 mg/L
-```
-> **R² = 0.722** — BOD is inherently noisier (it involves biological activity over 5 days), so lower R² is expected and realistic. The model still captures the dominant signal.
-
----
-
-### Model 3 — Anomaly Detection (Unsupervised)
-
-| Property | Value |
-|----------|-------|
-| **Algorithm** | `IsolationForest` (scikit-learn) |
-| **Purpose** | Detect structurally unusual discharge patterns without labeled anomaly data |
-| **contamination** | 0.05 (assumes ~5% of data is anomalous) |
-| **Training Data** | Full 5,000 samples (unsupervised — no labels needed) |
-| **Output** | `anomaly_score` (continuous, higher = more anomalous) |
-
-#### How Isolation Forest Works
-Instead of profiling "normal" behavior, it isolates observations:
-1. Randomly selects a feature and a split value.
-2. Repeats recursively to build isolation trees.
-3. **Anomalies are isolated in fewer splits** (shorter path length).
-4. The `decision_function` returns a score; we negate it so **higher = more anomalous**.
-
----
-
-## 3. Uncertainty Quantification (Confidence Scores)
-
-This is a **research-grade** capability that most hackathon projects lack.
-
-### How It Works (Per-Tree Variance)
-
-```python
-# For each prediction, we query ALL 100 individual trees:
-cod_std = np.std([tree.predict(x)[0] for tree in rf_cod.estimators_])
-bod_std = np.std([tree.predict(x)[0] for tree in rf_bod.estimators_])
-```
-
-- Each of the 100 trees in the Random Forest makes its own prediction.
-- We compute the **standard deviation** across all 100 tree predictions.
-- **Low std** → trees agree → **high confidence**.
-- **High std** → trees disagree → **low confidence** (input is far from training distribution).
-
-### Confidence Score Formula
-
-```python
-confidence_score = min(99.8, max(50.0, 100.0 - (cod_std / max(1.0, cod_hat)) * 100))
-```
-
-This maps the relative uncertainty (std / prediction) to a 50–99.8% confidence percentage.
-
-### Why This Matters
-- A judge asking "how do you know your prediction is accurate?" → **we show mathematical confidence intervals**.
-- A regulator won't act on `COD = 180 mg/L` alone. But `COD = 180 ±8 mg/L (Confidence: 91%)` is actionable intelligence.
-
----
-
-## 4. Anomaly Score Blending (Hybrid Detection)
-
-We don't rely on a single anomaly signal. We **blend** two independent anomaly detectors:
-
-```python
-# Z-score from rolling statistics (statistical anomaly)
-z_combo = max(abs(cod_z), abs(turbidity_z))
-
-# Final blended anomaly score
-anomaly_score = 0.5 * iso_score + 0.5 * min(1.0, z_combo / 3.0)
-```
-
-| Component | Weight | Type | What It Catches |
-|-----------|--------|------|-----------------|
-| **Isolation Forest** | 50% | ML-based (unsupervised) | Structurally unusual multivariate patterns |
-| **Rolling Z-Score** | 50% | Statistical | Sudden spikes vs. learned baseline behavior |
-
-This hybrid approach is more robust than either method alone.
-
----
-
-## 5. Risk Scoring Engine
-
-The final risk score combines three independent signals:
-
-```python
-risk = 0.5 * max_exceedance + 0.3 * anomaly_score + 0.2 * wqi_term
-```
-
-| Signal | Weight | Source |
-|--------|--------|--------|
-| **Pollutant Exceedance** | 50% | How far COD/BOD/TSS exceed legal limits |
-| **Anomaly Score** | 30% | Blended ML + statistical anomaly detection |
-| **Water Quality Index** | 20% | DOE-style WQI (6-parameter composite) |
-
-### Risk Classification
-
-| Risk Score | Level | Dashboard Action |
-|------------|-------|------------------|
-| > 0.7 | **CRITICAL** | Red alert, pattern flagged |
-| 0.4 – 0.7 | **WARNING** | Yellow warning, inspection recommended |
-| < 0.4 | **NORMAL** | Green, baseline behavior confirmed |
-
----
-
-## 6. Water Quality Index (WQI) — DOE Malaysia Standard
-
-We compute a **6-parameter composite WQI** aligned with the Department of Environment (DOE) Malaysia standard:
-
-```
-WQI = 0.22×SI_DO + 0.19×SI_BOD + 0.16×SI_COD + 0.15×SI_AN + 0.16×SI_SS + 0.12×SI_pH
-```
-
-Each sub-index (`SI_DO`, `SI_BOD`, etc.) maps raw sensor values to a 0–100 quality score using domain-specific transfer functions.
-
----
-
-## 7. Pattern Classification
-
-The system classifies detected anomalies into meaningful patterns:
-
-| Condition | Classification |
-|-----------|---------------|
-| `anomaly_score > 0.5` or risk ≥ WARNING | "Pattern Detected: Industrial Discharge Signature" |
-| `iso_score > 0.7` and CRITICAL | "High Anomaly Score (Possible Illegal Discharge)" |
-| `cod_pred > legal_limit` | "Predicted COD Limit Exceeded" |
-| All normal | "Learned baseline behavior normal" |
-
----
-
-## 8. Training Data Pipeline
-
-### Synthetic Data Generation (`generate_synthetic_data.py`)
-
-We generate **5,000 samples** simulating realistic industrial effluent sensor readings:
-
-| Feature | Distribution | Realistic Range |
-|---------|-------------|-----------------|
-| pH | Normal(7.0, 1.5) | 2 – 12 |
-| EC (µS/cm) | Normal(800, 300) | 100 – 3,000 |
-| Turbidity (NTU) | Normal(50, 40) | 1 – 500 |
-| DO (mg/L) | Normal(6.0, 2.0) | 0 – 10 |
-| Temperature (°C) | Normal(25.0, 5.0) | — |
-| Flow (m³/h) | Normal(100.0, 20.0) | — |
-
-### Target Variable Generation (Non-Linear Ground Truth)
-
-```python
-COD_true = turbidity × 1.8 + (100 - pH × 8) + EC × 0.05 + noise(σ=15)
-BOD_true = COD_true × Uniform(0.3, 0.6)
-```
-
-This models the real-world relationship where:
-- **Turbidity strongly correlates with COD** (suspended organics).
-- **Low/extreme pH increases pollution** (acidic/alkaline waste).
-- **EC contributes via dissolved chemical load**.
-- **BOD is a fraction of COD** (typical ratio: 0.3–0.6 in real wastewater).
-
----
-
-## 9. Model Artifacts (Serialized)
-
-All production models are stored as `.pkl` files in `backend/models/trained_models/`:
-
-| File | Size | Model |
-|------|------|-------|
-| `rf_cod.pkl` | ~2.5 MB | RandomForestRegressor (COD) |
-| `rf_bod.pkl` | ~2.5 MB | RandomForestRegressor (BOD) |
-| `iso_effluent.pkl` | ~1.5 MB | IsolationForest (Anomaly) |
-
-These are loaded at API startup via `joblib.load()` and remain in memory for sub-millisecond inference.
-
----
-
-## 10. Verification Summary
-
-| Verification Item | Result | Status |
-|--------------------|--------|--------|
-| COD Model R² on holdout set | **0.942** | ✅ PASS |
-| COD Model MAE | **13.73 mg/L** | ✅ PASS |
-| BOD Model R² on holdout set | **0.722** | ✅ PASS |
-| BOD Model MAE | **15.83 mg/L** | ✅ PASS |
-| IsolationForest trained & serialized | Converged | ✅ PASS |
-| Per-tree uncertainty extraction | Working (100 estimators) | ✅ PASS |
-| Confidence score displayed in UI | 50–99.8% range | ✅ PASS |
-| Anomaly spike triggers "Pattern Detected" | Confirmed via live demo | ✅ PASS |
-| Reset endpoint clears AI memory | `/demo/reset` working | ✅ PASS |
-| CSV export includes ML predictions | `/api/export/csv` working | ✅ PASS |
-| Live dashboard rendering ML output | Confirmed via browser | ✅ PASS |
-
----
-
-## 11. Answering Tough Judge Questions
-
-**Q: "Is this really AI?"**
-> Yes. We use concrete `RandomForestRegressor` models (100 decision trees each) for supervised COD/BOD prediction, and an `IsolationForest` for unsupervised anomaly detection. We also compute per-tree variance for uncertainty quantification. All models are trained, serialized, and loaded at runtime.
-
-**Q: "How accurate is it?"**
-> Our COD model achieves R² = 0.942 on a held-out test set (MAE = 13.73 mg/L). For production deployment, we would calibrate with real lab data from each industrial site using transfer learning.
-
-**Q: "What about false positives?"**
-> That's exactly why we include uncertainty intervals (±) and confidence scores. High uncertainty triggers a "Lab-in-the-Loop" recommendation rather than automatic enforcement. The system is a prioritization layer, not a replacement for certified laboratory testing.
-
-**Q: "Will it generalize to different industries?"**
-> We use a global base model trained on general effluent characteristics. For site-specific deployment, we would fine-tune with local lab data (transfer learning). The architecture already supports per-outlet model instances.
+1. **Domain shift:** the models are trained on one municipal plant, not on Indian industrial effluent. A pilot should collect paired online-sensor and laboratory readings at target outlets (for example, a CETP) and retrain with the same script.
+2. **Interval calibration:** conformal prediction on a calibration split would give ranges with guaranteed coverage.
+3. **Real discharge labels:** TNPCB inspection records of confirmed violations would allow detection to be measured directly.
+4. **Sensor faults:** a fouled or drifting sensor can look like a discharge. Production use should add sensor-health checks such as flat-lines, out-of-range values and drift against periodic lab samples.

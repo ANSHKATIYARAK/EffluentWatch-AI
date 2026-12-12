@@ -1,0 +1,133 @@
+{
+  "generated_at": "2026-12-12T17:58:49+00:00",
+  "dataset": {
+    "name": "UCI Water Treatment Plant (Bejar, Cortes & Poch, 1993)",
+    "url": "https://archive.ics.uci.edu/dataset/106/water+treatment+plant",
+    "description": "Daily lab measurements from an urban wastewater plant, Barcelona",
+    "first_day": "1990-01-01",
+    "last_day": "1991-10-30",
+    "n_days": 527,
+    "sampling_points": {
+      "E": "Raw influent (untreated)",
+      "D": "Secondary settler input (partially treated)",
+      "S": "Final treated effluent"
+    }
+  },
+  "split": {
+    "method": "chronological",
+    "train": "1990-01-01 to day before 1991-04-24",
+    "test": "1991-04-24 to 1991-10-30",
+    "split_day": "1991-04-24"
+  },
+  "features": {
+    "ph": "pH",
+    "ec_uScm": "Conductivity (uS/cm)",
+    "tss_mgL": "Total suspended solids (mg/L)"
+  },
+  "limits": {
+    "cod": 250.0,
+    "bod": 30.0,
+    "tss": 100.0,
+    "ph_min": 5.5,
+    "ph_max": 9.0
+  },
+  "environment": {
+    "python": "3.11.15",
+    "sklearn": "1.9.1"
+  },
+  "models": {
+    "cod": {
+      "type": "RandomForestRegressor (log target)",
+      "n_train": 1161,
+      "n_test": 381,
+      "r2": 0.788,
+      "mae_mgL": 45.3,
+      "naive_mae_mgL": 123.0,
+      "interval90_coverage": 0.777,
+      "limit_mgL": 250.0,
+      "breach_detection": {
+        "precision": 0.89,
+        "recall": 0.842,
+        "accuracy": 0.874,
+        "tp": 154,
+        "fp": 19,
+        "fn": 29,
+        "tn": 179
+      },
+      "per_stage": {
+        "E": {
+          "n": 130,
+          "mae": 74.6,
+          "lab_mean": 388.3
+        },
+        "D": {
+          "n": 125,
+          "mae": 40.5,
+          "lab_mean": 247.3
+        },
+        "S": {
+          "n": 126,
+          "mae": 20.0,
+          "lab_mean": 82.6
+        }
+      },
+      "feature_importance": {
+        "ph": 0.019,
+        "ec_uScm": 0.068,
+        "tss_mgL": 0.913
+      }
+    },
+    "bod": {
+      "type": "RandomForestRegressor (log target)",
+      "n_train": 1116,
+      "n_test": 385,
+      "r2": 0.8,
+      "mae_mgL": 20.1,
+      "naive_mae_mgL": 58.4,
+      "interval90_coverage": 0.777,
+      "limit_mgL": 30.0,
+      "breach_detection": {
+        "precision": 1.0,
+        "recall": 0.973,
+        "accuracy": 0.982,
+        "tp": 257,
+        "fp": 0,
+        "fn": 7,
+        "tn": 121
+      },
+      "per_stage": {
+        "E": {
+          "n": 130,
+          "mae": 34.1,
+          "lab_mean": 164.7
+        },
+        "D": {
+          "n": 126,
+          "mae": 21.7,
+          "lab_mean": 102.6
+        },
+        "S": {
+          "n": 129,
+          "mae": 4.4,
+          "lab_mean": 19.1
+        }
+      },
+      "feature_importance": {
+        "ph": 0.009,
+        "ec_uScm": 0.03,
+        "tss_mgL": 0.96
+      }
+    },
+    "anomaly": {
+      "type": "IsolationForest",
+      "contamination": 0.03,
+      "alarm_threshold": -0.05204,
+      "alarm_threshold_rule": "0.5th percentile of training scores",
+      "n_train": 1181,
+      "n_test_real": 392,
+      "false_alarm_rate_real_days": 0.003,
+      "detection_rate_injected_events": 1.0,
+      "note": "No labelled illegal-discharge events exist in public data. Detection rate is measured on synthetic discharge signatures (pH shock, +1500-4000 uS/cm, 3-8x solids) injected into real held-out readings."
+    }
+  }
+}

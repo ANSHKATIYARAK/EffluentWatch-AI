@@ -1,21 +1,40 @@
-from pydantic_settings import BaseSettings
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from backend.core.limits import CPCB_LIMITS
+
 
 class Settings(BaseSettings):
-    app_name: str = "EffluentWatch API"
-    api_host: str = "0.0.0.0"
+    """All settings can be overridden with environment variables prefixed EW_,
+    e.g. EW_COD_LIMIT=150 or EW_REPLAY=false, or in a .env file."""
+
+    model_config = SettingsConfigDict(env_prefix="EW_", env_file=".env", extra="ignore")
+
+    app_name: str = "EffluentWatch AI"
+    api_host: str = "127.0.0.1"
     api_port: int = 5000
     log_level: str = "INFO"
-    sim_mode: bool = True
-    
-    # Simple thresholds that could be overridden via env
-    cod_limit: float = 150.0
-    bod_limit: float = 50.0
-    tss_limit: float = 100.0
 
-    class Config:
-        env_file = ".env"
+    # Discharge limits (default: CPCB general standards, inland surface water)
+    cod_limit: float = CPCB_LIMITS["cod"]
+    bod_limit: float = CPCB_LIMITS["bod"]
+    tss_limit: float = CPCB_LIMITS["tss"]
+    ph_min: float = CPCB_LIMITS["ph_min"]
+    ph_max: float = CPCB_LIMITS["ph_max"]
 
-settings = Settings()
+    # Replay of real held-out plant data (used when no live sensors are connected)
+    replay: bool = True
+    replay_interval_s: float = 2.0
 
-def get_settings():
-    return settings
+    # Shared secret for /ingest from field devices. Empty = no auth (local demo only).
+    ingest_token: str = ""
+
+    def limits(self) -> dict:
+        return {"cod": self.cod_limit, "bod": self.bod_limit, "tss": self.tss_limit,
+                "ph_min": self.ph_min, "ph_max": self.ph_max}
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

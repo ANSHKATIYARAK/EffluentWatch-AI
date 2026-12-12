@@ -1,32 +1,15 @@
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
-dist/
-build/
-*.egg
+.venv/
 venv/
+.pytest_cache/
 .env
 
-# ML Models (large binaries)
-# Include them for this project since they're needed for demo
-# backend/models/trained_models/*.pkl
-
-# IDE
+# IDE / OS
 .vscode/
 .idea/
-*.swp
-*.swo
-
-# OS
 Thumbs.db
 .DS_Store
 
-# Data artifacts
-experiments/soft_sensor/synthetic_lab_data.csv
-
-# Logs
 *.log
-
-# Gemini
-.gemini/
